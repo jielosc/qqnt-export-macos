@@ -129,6 +129,13 @@ def create_server():
                 "for the first page; preserve the other filters when continuing."
             ),
         ] = "",
+        include_stickers: Annotated[
+            bool,
+            _field(
+                "When QQNT_INCLUDE_MEDIA_PATHS=1, also include sticker/animated-emoji "
+                "entries in media. Defaults to false so stickers do not bloat context."
+            ),
+        ] = False,
     ) -> dict:
         """Read one paginated batch of recent QQ messages in chronological order.
 
@@ -162,6 +169,8 @@ def create_server():
             limit=limit,
             conversation_id=requested,
             cursor=cursor or None,
+            include_media_paths=_enabled("QQNT_INCLUDE_MEDIA_PATHS"),
+            include_stickers=include_stickers,
         )
 
     @server.tool(

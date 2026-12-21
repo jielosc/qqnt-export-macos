@@ -87,3 +87,29 @@ def test_mcp_refuses_content_without_explicit_switch(monkeypatch):
             return await client.call_tool("qq_recent_messages", {})
 
     assert asyncio.run(call_recent()).is_error
+
+
+def test_mcp_media_paths_env_gate_and_sticker_param(monkeypatch):
+    mcp = pytest.importorskip("mcp")
+    monkeypatch.delenv("QQNT_INCLUDE_MEDIA_PATHS", raising=False)
+    assert not mcp_server._enabled("QQNT_INCLUDE_MEDIA_PATHS")
+    monkeypatch.setenv("QQNT_INCLUDE_MEDIA_PATHS", "1")
+    assert mcp_server._enabled("QQNT_INCLUDE_MEDIA_PATHS")
+
+    captured: dict = {}
+
+    class FakeReader:
+        def recent(self, **kwargs):
+            captured.update(kwargs)
+            return {"messages": [], "has_more": False}
+
+    monkeypatch.setenv("QQNT_ALLOW_CONTENT", "1")
+    monkeypatch.setattr(mcp_server, "reader_from_environment", lambda: FakeReader())
+
+    async def call_recent():
+        async with mcp.Client(mcp_server.create_server()) as client:
+            return await client.call_tool("qq_recent_messages", {"minutes": 5})
+
+    assert not asyncio.run(call_recent()).is_error
+    assert captured["include_media_paths"] is True
+    assert captured["include_stickers"] is False
