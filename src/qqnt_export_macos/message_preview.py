@@ -289,6 +289,70 @@ def message_metadata(
     return {"mentions": mentions, "elements": structured_elements}
 
 
+_STICKER_SUMMARIES = frozenset({"[动画表情]", "[表情]"})
+_STICKER_META_FIELDS = (45821, 45822, 45825, 45826)
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _extract_md5(fields: Mapping[int, list[int | bytes]]) -> str | None:
+    raw_md5 = _text(fields.get(45424, [b""])[-1]).lower()
+    if len(raw_md5) == 32 and all(char in _HEX_CHARS for char in raw_md5):
+        return raw_md5
+    filename = _text(fields.get(45402, [b""])[-1]).lower()
+    prefix = filename[:32]
+    if len(prefix) == 32 and all(char in _HEX_CHARS for char in prefix):
+        return prefix
+    return None
+
+
+def extract_media_items(body: bytes | None) -> list[dict]:
+    """Extract sanitized media descriptors for type-2 image/sticker elements.
+
+    Regular images (``kind == "image"``) and stickers/animated emojis
+    (``kind == "sticker"``) are tagged separately so callers can omit sticker
+    paths by default and avoid flooding model context.
+    """
+    if not body:
+        return []
+    items: list[dict] = []
+    try:
+        for number, wire_type, value in iter_fields(bytes(body)):
+            if number != 40800 or wire_type != 2 or not isinstance(value, bytes):
+                continue
+            fields: dict[int, list[int | bytes]] = {}
+            for field_number, _field_wire_type, field_value in iter_fields(value):
+                fields.setdefault(field_number, []).append(field_value)
+            if int(fields.get(45002, [0])[-1]) != 2:
+                continue
+            summary = _text(fields.get(45815, [b""])[-1])
+            has_sticker_meta = any(
+                isinstance(raw, int) and raw != 0
+                for key in _STICKER_META_FIELDS
+                for raw in fields.get(key, [])
+            )
+            kind = (
+                "sticker"
+                if summary in _STICKER_SUMMARIES or has_sticker_meta
+                else "image"
+            )
+            width = fields.get(45411, [0])[-1]
+            height = fields.get(45412, [0])[-1]
+            item: dict[str, object] = {"kind": kind}
+            md5 = _extract_md5(fields)
+            if md5:
+                item["md5"] = md5
+            if isinstance(width, int) and width > 0:
+                item["width"] = width
+            if isinstance(height, int) and height > 0:
+                item["height"] = height
+            if summary:
+                item["summary"] = summary
+            items.append(item)
+    except (ProtobufDecodeError, TypeError, ValueError):
+        return []
+    return items
+
+
 def chatlab_message_type(body: bytes | None) -> int:
     """Map a QQNT body to the closest ChatLab message type.
 

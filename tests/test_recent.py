@@ -191,3 +191,101 @@ def test_group_name_resolution_requires_unique_match():
     )
     with pytest.raises(ValueError, match="no QQ group matches"):
         reader.resolve_group_name("group:1", {"group:2"})
+
+
+def test_resolve_local_pic_prefers_ori_and_uses_month_fast_path(tmp_path):
+    from datetime import datetime
+    from qqnt_export_macos.recent import resolve_local_pic
+
+    pic_root = tmp_path / "nt_data/Pic"
+    md5 = "0123456789abcdef0123456789abcdef"
+    ts = int(datetime(2026, 12, 15, 10, 0).timestamp())
+    ori = pic_root / "2026-12/Ori" / f"{md5.upper()}.jpg"
+    thumb = pic_root / "2026-12/Thumb" / f"{md5}_720.jpg"
+    thumb.parent.mkdir(parents=True)
+    thumb.write_bytes(b"small")
+    assert resolve_local_pic(pic_root, md5, timestamp=ts) == (str(thumb), "thumb")
+
+    ori.parent.mkdir(parents=True)
+    ori.write_bytes(b"larger-original")
+    assert resolve_local_pic(pic_root, md5, timestamp=ts) == (str(ori), "ori")
+    assert resolve_local_pic(pic_root, "not-an-md5", timestamp=ts) == (None, None)
+
+
+def test_recent_media_paths_opt_in_and_separates_stickers(tmp_path):
+    def _varint(value: int) -> bytes:
+        out = bytearray()
+        while value > 0x7F:
+            out.append((value & 0x7F) | 0x80)
+            value >>= 7
+        out.append(value)
+        return bytes(out)
+
+    def _field(number: int, value: int | bytes) -> bytes:
+        if isinstance(value, int):
+            return _varint(number << 3) + _varint(value)
+        return _varint((number << 3) | 2) + _varint(len(value)) + value
+
+    md5_img = "11112222333344445555666677778888"
+    md5_stk = "aaaabbbbccccddddeeeeffff00001111"
+    body = _field(
+        40800,
+        _field(45002, 2) + _field(45424, md5_img.encode()) + _field(45411, 320),
+    ) + _field(
+        40800,
+        _field(45002, 2)
+        + _field(45424, md5_stk.encode())
+        + _field(45815, "[动画表情]".encode()),
+    )
+
+    nt_db = tmp_path / "nt_qq_demo/nt_db"
+    nt_db.mkdir(parents=True)
+    now = int(time.time())
+    from datetime import datetime
+
+    month = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m")
+    img_path = tmp_path / "nt_qq_demo/nt_data/Pic" / month / "Ori" / f"{md5_img}.png"
+    img_path.parent.mkdir(parents=True)
+    img_path.write_bytes(b"png")
+
+    connection = sqlite3.connect(":memory:")
+    for table in ("c2c_msg_table", "group_msg_table", "dataline_msg_table"):
+        _schema(connection, table)
+    connection.execute(
+        "INSERT INTO c2c_msg_table VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (1, 1, "u_peer", 1, now, "peer", 100, 100, "Peer", "", 1, body),
+    )
+
+    reader = object.__new__(QQRecentReader)
+    reader.nt_db = nt_db
+    reader.group_mirror = None
+    reader._connection = lambda: sqlite3.connect(":memory:")
+
+    # Use a non-closing proxy around our populated in-memory DB
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return connection.execute(*args, **kwargs)
+
+        def close(self):
+            pass
+
+    reader._connection = lambda: _ConnProxy()
+
+    default_res = reader.recent(minutes=5)
+    assert "media" not in default_res["messages"][0]
+    assert "sticker_count" not in default_res["messages"][0]
+
+    media_res = reader.recent(minutes=5, include_media_paths=True)
+    msg = media_res["messages"][0]
+    assert msg["sticker_count"] == 1
+    assert len(msg["media"]) == 1
+    assert msg["media"][0]["kind"] == "image"
+    assert msg["media"][0]["local_path"] == str(img_path)
+    assert msg["media"][0]["variant"] == "ori"
+
+    all_res = reader.recent(minutes=5, include_media_paths=True, include_stickers=True)
+    assert "sticker_count" not in all_res["messages"][0]
+    assert [item["kind"] for item in all_res["messages"][0]["media"]] == [
+        "image",
+        "sticker",
+    ]

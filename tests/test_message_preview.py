@@ -1,5 +1,6 @@
 from qqnt_export_macos.message_preview import (
     chatlab_message_type,
+    extract_media_items,
     message_metadata,
     message_preview,
 )
@@ -137,3 +138,26 @@ def test_reply_metadata_includes_embedded_quoted_context():
         "timestamp": 1234567890,
         "content": "被回复内容",
     }
+
+
+def test_extract_media_items_separates_images_and_stickers():
+    md5_img = b"0123456789abcdef0123456789abcdef"
+    md5_stk = b"fedcba9876543210fedcba9876543210"
+    image = (
+        _field(45002, 2)
+        + _field(45424, md5_img)
+        + _field(45411, 800)
+        + _field(45412, 600)
+    )
+    anim_sticker = (
+        _field(45002, 2)
+        + _field(45424, md5_stk)
+        + _field(45815, "[动画表情]".encode())
+    )
+    meta_sticker = _field(45002, 2) + _field(45402, b"aaaabbbbccccdddd1111222233334444.gif") + _field(45821, 18832)
+
+    assert extract_media_items(_body(image) + _body(anim_sticker) + _body(meta_sticker)) == [
+        {"kind": "image", "md5": md5_img.decode(), "width": 800, "height": 600},
+        {"kind": "sticker", "md5": md5_stk.decode(), "summary": "[动画表情]"},
+        {"kind": "sticker", "md5": "aaaabbbbccccdddd1111222233334444"},
+    ]

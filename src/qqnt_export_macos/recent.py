@@ -15,7 +15,7 @@ import time
 
 from .decrypt import _open_encrypted, _read_key
 from .live import LiveDatabaseMirror, discover_active_nt_db, select_mirror_key
-from .message_preview import message_metadata, message_preview
+from .message_preview import extract_media_items, message_metadata, message_preview
 from .snapshot import DEFAULT_QQ_ROOT
 
 
@@ -341,6 +341,79 @@ def query_group_member_names(connection, group_id: str) -> dict[str, str]:
     return names
 
 
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _month_candidates(timestamp: int | None) -> list[str]:
+    if not timestamp:
+        return []
+    try:
+        moment = datetime.fromtimestamp(timestamp).astimezone()
+    except (OSError, OverflowError, ValueError):
+        return []
+    year, month = moment.year, moment.month
+    months: list[str] = []
+    for delta in (0, -1, 1):
+        shifted = (year * 12 + (month - 1)) + delta
+        if shifted > 0:
+            months.append(f"{shifted // 12:04d}-{shifted % 12 + 1:02d}")
+    return months
+
+
+def _match_pic_in_dir(directory: Path, md5: str) -> Path | None:
+    if not directory.is_dir():
+        return None
+    try:
+        matches = sorted(
+            (
+                path
+                for path in directory.iterdir()
+                if path.is_file() and path.name.lower().startswith(md5)
+            ),
+            key=lambda path: (-path.stat().st_size, path.name),
+        )
+    except OSError:
+        return None
+    return matches[0] if matches else None
+
+
+def resolve_local_pic(
+    pic_root: Path, md5: str, *, timestamp: int | None = None
+) -> tuple[str | None, str | None]:
+    """Locate a cached macOS QQNT image under ``nt_data/Pic/YYYY-MM/{Ori,Thumb}``."""
+    digest = md5.strip().lower()
+    if len(digest) != 32 or not all(char in _HEX_CHARS for char in digest):
+        return None, None
+    if not pic_root.is_dir():
+        return None, None
+
+    month_dirs = [pic_root / month for month in _month_candidates(timestamp)]
+    checked = {path for path in month_dirs}
+    for month_dir in month_dirs:
+        for variant, folder in (("ori", "Ori"), ("thumb", "Thumb")):
+            hit = _match_pic_in_dir(month_dir / folder, digest)
+            if hit is not None:
+                return str(hit), variant
+
+    try:
+        fallback_months = sorted(
+            (
+                path
+                for path in pic_root.iterdir()
+                if path.is_dir() and path not in checked and len(path.name) == 7
+            ),
+            reverse=True,
+        )[:6]
+    except OSError:
+        return None, None
+    for month_dir in fallback_months:
+        for variant, folder in (("ori", "Ori"), ("thumb", "Thumb")):
+            hit = _match_pic_in_dir(month_dir / folder, digest)
+            if hit is not None:
+                return str(hit), variant
+    return None, None
+
+
 class QQRecentReader:
     """Refresh a live mirror and return sanitized recent-message records."""
 
@@ -451,6 +524,8 @@ class QQRecentReader:
         conversation_id: str | None = None,
         conversation_name: str | None = None,
         cursor: str | None = None,
+        include_media_paths: bool = False,
+        include_stickers: bool = False,
     ) -> dict:
         if conversation_id and conversation_name:
             raise ValueError("use conversation_id or conversation_name, not both")
@@ -490,6 +565,7 @@ class QQRecentReader:
                     }
                 finally:
                     member_connection.close()
+        pic_root = self.nt_db.parent / "nt_data" / "Pic"
         messages = []
         for row in reversed(page.rows):
             key = str(row.pop("conversation_key") or "unknown")
@@ -498,24 +574,46 @@ class QQRecentReader:
             sender = row.pop("card") or row.pop("nickname")
             sender = sender or row.get("sender_number") or row.get("sender_uid")
             sent_at = int(row["sent_at"] or 0)
-            messages.append(
-                {
-                    "conversation_id": f"{kind}:{key}",
-                    "conversation_name": group_names.get(key) if kind == "group" else None,
-                    "message_id": str(row["message_id"]),
-                    "timestamp": sent_at,
-                    "time": datetime.fromtimestamp(sent_at).astimezone().isoformat()
-                    if sent_at
-                    else None,
-                    "sender": str(sender) if sender is not None else "unknown",
-                    "sender_number": row.get("sender_number"),
-                    "content": message_preview(body),
-                    "content_metadata": message_metadata(
-                        body,
-                        member_names=member_names_by_group.get(key),
-                    ),
-                }
-            )
+            entry = {
+                "conversation_id": f"{kind}:{key}",
+                "conversation_name": group_names.get(key) if kind == "group" else None,
+                "message_id": str(row["message_id"]),
+                "timestamp": sent_at,
+                "time": datetime.fromtimestamp(sent_at).astimezone().isoformat()
+                if sent_at
+                else None,
+                "sender": str(sender) if sender is not None else "unknown",
+                "sender_number": row.get("sender_number"),
+                "content": message_preview(body),
+                "content_metadata": message_metadata(
+                    body,
+                    member_names=member_names_by_group.get(key),
+                ),
+            }
+            if include_media_paths:
+                media_items = extract_media_items(body)
+                if media_items:
+                    resolved_media = []
+                    sticker_count = 0
+                    for item in media_items:
+                        if item["kind"] == "sticker" and not include_stickers:
+                            sticker_count += 1
+                            continue
+                        enriched = dict(item)
+                        md5 = item.get("md5")
+                        if isinstance(md5, str):
+                            local_path, variant = resolve_local_pic(
+                                pic_root, md5, timestamp=sent_at or None
+                            )
+                            if local_path:
+                                enriched["local_path"] = local_path
+                                enriched["variant"] = variant
+                        resolved_media.append(enriched)
+                    if resolved_media:
+                        entry["media"] = resolved_media
+                    if sticker_count:
+                        entry["sticker_count"] = sticker_count
+            messages.append(entry)
         return {
             "synced_at": datetime.now().astimezone().isoformat(),
             "refresh_ms": round((time.monotonic() - started) * 1000),
