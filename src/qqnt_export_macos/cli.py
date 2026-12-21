@@ -115,6 +115,16 @@ def _build_parser() -> argparse.ArgumentParser:
     snapshot.add_argument("destination", type=Path)
     snapshot.add_argument("--source", type=Path, default=DEFAULT_QQ_ROOT)
     snapshot.add_argument("--mode", choices=("full", "databases"), default="databases")
+    snapshot.add_argument(
+        "--no-clone",
+        action="store_true",
+        help="copy files instead of using APFS copy-on-write cloning",
+    )
+    snapshot.add_argument(
+        "--exclude-caches",
+        action="store_true",
+        help="in full mode, skip large media and runtime cache directories",
+    )
 
     accounts = subparsers.add_parser("accounts", help="list database directories")
     accounts.add_argument("root", type=Path)
@@ -219,7 +229,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if arguments.command == "snapshot":
             manifest = create_snapshot(
-                arguments.destination, arguments.source, arguments.mode
+                arguments.destination,
+                arguments.source,
+                arguments.mode,
+                use_clone=not arguments.no_clone,
+                exclude_caches=arguments.exclude_caches,
             )
             print(f"snapshot complete: {len(manifest['databases'])} databases")
             return 0

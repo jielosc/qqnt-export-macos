@@ -58,3 +58,49 @@ def test_snapshot_rejects_live_wal(tmp_path: Path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="non-empty database journals"):
         create_snapshot(tmp_path / "snapshot", source, "databases")
+
+
+def test_clone_or_copy_falls_back_when_clonefile_fails(tmp_path: Path, monkeypatch):
+    source = tmp_path / "src.bin"
+    destination = tmp_path / "dst.bin"
+    source.write_bytes(b"payload")
+    monkeypatch.setattr(snapshot_module, "_LIBC_CLONEFILE", lambda *_args: -1)
+
+    result = snapshot_module._clone_or_copy(source, destination, use_clone=True)
+    assert result == str(destination)
+    assert destination.read_bytes() == b"payload"
+
+
+def test_full_snapshot_exclude_caches_skips_media_and_runtime_caches(
+    tmp_path: Path, monkeypatch
+):
+    source = tmp_path / "QQ"
+    (source / "nt_qq_demo/nt_db").mkdir(parents=True)
+    (source / "nt_qq_demo/nt_db/nt_msg.db").write_bytes(b"db")
+    (source / "nt_qq_demo/nt_data/Pic/2026-12/Ori").mkdir(parents=True)
+    (source / "nt_qq_demo/nt_data/Pic/2026-12/Ori/big.jpg").write_bytes(b"img")
+    (source / "nt_qq_demo/nt_data/Emoji").mkdir(parents=True)
+    (source / "nt_qq_demo/nt_data/Emoji/e.png").write_bytes(b"emoji")
+    (source / "nt_qq_demo/nt_data/mmkv").mkdir(parents=True)
+    (source / "nt_qq_demo/nt_data/mmkv/state").write_bytes(b"mmkv")
+    (source / "Cache").mkdir(parents=True)
+    (source / "Cache/blob").write_bytes(b"cache")
+    (source / "versions").mkdir(parents=True)
+    (source / "versions/config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(snapshot_module, "qq_is_running", lambda: False)
+
+    destination = tmp_path / "snapshot"
+    manifest = create_snapshot(
+        destination, source, "full", use_clone=False, exclude_caches=True
+    )
+    target = destination / "Library/Application Support/QQ"
+    assert (target / "nt_qq_demo/nt_db/nt_msg.db").read_bytes() == b"db"
+    assert (target / "nt_qq_demo/nt_data/mmkv/state").read_bytes() == b"mmkv"
+    assert (target / "versions/config.json").read_text(encoding="utf-8") == "{}"
+    assert (target / "Cache").is_dir()
+    assert list((target / "Cache").iterdir()) == []
+    assert (target / "nt_qq_demo/nt_data/Pic").is_dir()
+    assert list((target / "nt_qq_demo/nt_data/Pic").iterdir()) == []
+    assert (target / "nt_qq_demo/nt_data/Emoji").is_dir()
+    assert list((target / "nt_qq_demo/nt_data/Emoji").iterdir()) == []
+    assert manifest["databases"][0]["path"].endswith("nt_qq_demo/nt_db/nt_msg.db")
